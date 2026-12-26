@@ -1,0 +1,63 @@
+name: Build VisionClaude IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check Xcode
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          command -v xcodegen || brew install xcodegen
+
+      - name: Configure iOS project
+        working-directory: ClaudeVision/ios
+        run: |
+          mkdir -p Config
+          cat > Config/Local.xcconfig <<'EOF'
+          DEVELOPMENT_TEAM =
+          PRODUCT_BUNDLE_IDENTIFIER = com.rajat.visionclaude
+          VC_WIFI_STREAMING = NO
+          EOF
+          xcodegen generate
+
+      - name: Build unsigned application
+        working-directory: ClaudeVision/ios
+        run: |
+          xcodebuild \
+            -project ClaudeVision.xcodeproj \
+            -scheme ClaudeVision \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/visionclaude-build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R "$RUNNER_TEMP/visionclaude-build/Build/Products/Debug-iphoneos/ClaudeVision.app" Payload/
+          ditto -c -k --keepParent Payload VisionClaude.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: VisionClaude-IPA
+          path: VisionClaude.ipa
+          retention-days: 7
