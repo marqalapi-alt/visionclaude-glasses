@@ -36,6 +36,15 @@ struct HomeAssistantClient {
     /// Narrower than needsVision: only phrases that clearly point at something in view,
     /// so the camera turns on by itself for "turn off that lamp" but not "is it going to rain".
     static func pointsAtSomething(_ text: String) -> Bool {
+        // Match whole phrases in partial and final transcripts, including "cos’è"
+        // and "c'è" with either apostrophe and optional accents or punctuation.
+        let italian = text.folding(options: [.diacriticInsensitive, .caseInsensitive],
+                                   locale: Locale(identifier: "it-IT"))
+            .components(separatedBy: CharacterSet.letters.inverted)
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        let padded = " \(italian) "
+        if italianVisualPhrases.contains(where: { padded.contains(" \($0) ") }) { return true }
+
         let words = text.lowercased()
             .components(separatedBy: CharacterSet.letters.union(CharacterSet(charactersIn: "'")).inverted)
             .filter { !$0.isEmpty }
@@ -47,6 +56,23 @@ struct HomeAssistantClient {
         }
         return words.contains("here") && words.contains("in")
     }
+
+    private static let italianVisualPhrases = [
+        "guarda", "inquadra", "cosa vedi", "che vedi", "cosa sto guardando",
+        "vedi questo", "vedi questa", "cosa c e di fronte a me",
+        "cosa sto vedendo", "cosa ho davanti", "cosa c e davanti", "cosa c e qui",
+        "cosa ho in mano", "cosa tengo in mano", "cosa c e intorno a me",
+        "cos e questo", "cos e questa", "cosa e questo", "cosa e questa",
+        "cosa sono questi", "cosa sono queste", "che oggetto e",
+        "descrivi la scena", "descrivi l ambiente", "descrivi l immagine",
+        "descrivi questo", "descrivi questa", "analizza questo", "analizza questa",
+        "leggi questo", "leggi questa", "leggi qui", "cosa c e scritto",
+        "leggi il testo", "leggi il cartello", "leggi l etichetta", "leggi la scritta",
+        "cosa dice questo", "traduci questo", "traduci questa", "riconosci questo",
+        "usa la fotocamera", "apri la fotocamera", "attiva la fotocamera",
+        "accendi la fotocamera", "attiva la camera", "apri la camera", "attiva fotocamera",
+        "accendi la videocamera", "attiva la telecamera", "scatta una foto", "fai una foto"
+    ]
 
     static func needsVision(_ text: String) -> Bool {
         let words = Set(text.lowercased()
@@ -62,7 +88,7 @@ struct HomeAssistantClient {
 
     /// Returns the spoken reply when Home Assistant handled the sentence,
     /// or nil when Claude should take it.
-    func handle(_ text: String) async -> Result? {
+    func handle(_ text: String, language: SpeechLanguage) async -> Result? {
         var request = URLRequest(url: baseURL.appendingPathComponent("api/conversation/process"))
         request.httpMethod = "POST"
         request.timeoutInterval = timeout
@@ -70,7 +96,7 @@ struct HomeAssistantClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = [
             "text": text,
-            "language": "en",
+            "language": String(language.rawValue.prefix(2)),
             // The built-in agent only: local intent matching, no LLM, so it's fast
             // and says "no match" instead of guessing.
             "agent_id": "conversation.home_assistant",

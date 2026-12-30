@@ -6,6 +6,8 @@ struct ClaudeConfig: Codable {
     var videoFrameInterval: TimeInterval = 1.0
     var videoJPEGQuality: Double = 0.85
     var speechPauseThreshold: TimeInterval = 2.0
+    var speech = SpeechPreferences()
+    // Legacy provider fields round-trip for existing installations only.
     var elevenLabsAPIKey: String = ""
     var elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM" // Rachel (default)
     var channelToken: String = ""
@@ -19,14 +21,13 @@ struct ClaudeConfig: Codable {
     var homeAssistantFirst: Bool = true
     /// Filming a demo: camera stays on and requests send after a shorter pause.
     var filmingMode: Bool = false
-    /// Home Assistant speech engine to speak replies with (e.g. a Fish Audio
-    /// voice, "tts.my_voice"). Blank = ElevenLabs if set, else the iPhone voice.
+    /// Retained for migration. All speech now uses the local Apple voice.
     var homeAssistantVoice: String = ""
     /// "always": every sentence is sent. "wake": only sentences starting with
-    /// "Hey Claude" (or the wake word), right after a glasses button press, or as
+    /// the configured wake word, right after a glasses button press, or as
     /// a quick follow-up to a reply.
     var listenMode: String = "always"
-    var wakeWord: String = "Claude"
+    var wakeWord: String = "JARVIS"
 
     /// Host with whitespace, any scheme, path, or ":port" stripped, so a pasted
     /// "http://192.168.1.20:18790/" can't crash URL building.
@@ -126,6 +127,8 @@ extension ClaudeConfig {
     init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // A missing or unreadable voice preference must never erase the gateway.
+        speech = (try? c.decode(SpeechPreferences.self, forKey: .speech)) ?? speech
         gatewayHost = try c.decodeIfPresent(String.self, forKey: .gatewayHost) ?? gatewayHost
         gatewayPort = try c.decodeIfPresent(Int.self, forKey: .gatewayPort) ?? gatewayPort
         videoFrameInterval = try c.decodeIfPresent(TimeInterval.self, forKey: .videoFrameInterval) ?? videoFrameInterval

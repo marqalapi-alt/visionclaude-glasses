@@ -7,6 +7,9 @@ struct SettingsView: View {
     let frameSourceStatus: FrameSourceStatus
     let rayBanManager: RayBanManager
     @ObservedObject var modeManager: ModeManager
+    let speechManager: SpeechManager
+    let isProcessing: Bool
+    let togglePreview: () -> Void
     let onConnect: () -> Void
     let onConnectGlasses: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -16,7 +19,6 @@ struct SettingsView: View {
     @State private var showAddCustomMode = false
     @State private var haToken: String = HomeAssistantToken.load()
     @State private var haTestResult: String?
-    @State private var haVoices: [(id: String, name: String)] = []
 
     // Anthropic brand accent
     private let accentColor = Color(red: 232/255, green: 123/255, blue: 53/255)
@@ -215,18 +217,6 @@ struct SettingsView: View {
                     .onChange(of: haToken) { _, newValue in HomeAssistantToken.save(newValue) }
             }
 
-            HStack(spacing: 14) {
-                settingIcon("waveform", color: .orange)
-                Picker("Voice", selection: $config.homeAssistantVoice) {
-                    Text("iPhone / ElevenLabs").tag("")
-                    ForEach(haVoices, id: \.id) { v in Text(v.name).tag(v.id) }
-                    if !config.homeAssistantVoice.isEmpty && !haVoices.contains(where: { $0.id == config.homeAssistantVoice }) {
-                        Text(config.homeAssistantVoice).tag(config.homeAssistantVoice)
-                    }
-                }
-            }
-            .task(id: config.homeAssistantURL + haToken) { await loadHAVoices() }
-
             Toggle(isOn: $config.homeAssistantFirst) {
                 HStack(spacing: 14) {
                     settingIcon("bolt.fill", color: .orange)
@@ -251,22 +241,6 @@ struct SettingsView: View {
                 .textCase(nil)
                 .font(.subheadline.weight(.semibold))
         }
-    }
-
-    /// Lists Home Assistant's speech engines (tts.* entities) for the Voice picker.
-    private func loadHAVoices() async {
-        guard let base = config.homeAssistantBaseURL, !haToken.isEmpty else { haVoices = []; return }
-        var req = URLRequest(url: base.appendingPathComponent("api/states"))
-        req.timeoutInterval = 5
-        req.setValue("Bearer \(haToken.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let states = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
-        haVoices = states.compactMap { st in
-            guard let id = st["entity_id"] as? String, id.hasPrefix("tts.") else { return nil }
-            let name = (st["attributes"] as? [String: Any])?["friendly_name"] as? String ?? id
-            return (id, name)
-        }.sorted { $0.name < $1.name }
     }
 
     private func testHomeAssistant() {
@@ -552,6 +526,15 @@ struct SettingsView: View {
     private var voiceSection: some View {
         Section {
             HStack(spacing: 14) {
+                settingIcon("globe", color: .green)
+                Picker("Recognition", selection: $config.speech.language) {
+                    ForEach(SpeechLanguage.allCases, id: \.self) { language in
+                        Text(language.title).tag(language)
+                    }
+                }
+            }
+
+            HStack(spacing: 14) {
                 settingIcon("ear", color: .green)
                 Picker("Listen", selection: $config.listenMode) {
                     Text("Always").tag("always")
@@ -564,7 +547,7 @@ struct SettingsView: View {
                     settingIcon("text.bubble", color: .green)
                     Text("Wake Word")
                     Spacer()
-                    TextField("Claude", text: $config.wakeWord)
+                    TextField("JARVIS", text: $config.wakeWord)
                         .multilineTextAlignment(.trailing)
                         .autocorrectionDisabled()
                         .foregroundStyle(.secondary)
@@ -584,72 +567,10 @@ struct SettingsView: View {
                     .tint(accentColor)
             }
 
-            HStack(spacing: 14) {
-                settingIcon("speaker.wave.3.fill", color: .green)
-                Text("TTS Provider")
-                Spacer()
-                Text(config.homeAssistantVoice.isEmpty ? "iPhone" : "Home Assistant")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(.fill.tertiary, in: Capsule())
-            }
+            VoiceControls(preferences: $config.speech, speechManager: speechManager,
+                          isProcessing: isProcessing, togglePreview: togglePreview)
         } header: {
             Label("Voice & Speech", systemImage: "mic.circle")
-                .textCase(nil)
-                .font(.subheadline.weight(.semibold))
-        }
-    }
-
-    // MARK: - ElevenLabs Section
-
-    private var elevenLabsSection: some View {
-        Section {
-            HStack(spacing: 14) {
-                settingIcon("key.fill", color: .cyan)
-                Text("API Key")
-                Spacer()
-                SecureField("ElevenLabs API key", text: $config.elevenLabsAPIKey)
-                    .multilineTextAlignment(.trailing)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-            }
-
-            if !config.elevenLabsAPIKey.isEmpty {
-                let selectedVoice = ElevenLabsVoice.voice(for: config.elevenLabsVoiceId)
-
-                // Voice picker (Navigation-style for better UX)
-                Picker(selection: $config.elevenLabsVoiceId) {
-                    ForEach(ElevenLabsVoice.allVoices) { voice in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(voice.name)
-                                    .font(.body)
-                                Text(voice.description)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .tag(voice.id)
-                    }
-                } label: {
-                    HStack(spacing: 14) {
-                        settingIcon("person.wave.2.fill", color: .cyan)
-                        Text("Voice")
-                        Spacer()
-                        Text(selectedVoice.name)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .onChange(of: config.elevenLabsVoiceId) { _, newValue in
-                    let voice = ElevenLabsVoice.voice(for: newValue)
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    print("[Settings] Voice changed to: \(voice.name)")
-                }
-            }
-        } header: {
-            Label("ElevenLabs TTS", systemImage: "waveform.circle")
                 .textCase(nil)
                 .font(.subheadline.weight(.semibold))
         }

@@ -24,14 +24,18 @@ class SessionViewModel: ObservableObject {
 
     @Published var config: ClaudeConfig {
         didSet {
-            bridge.updateConfig(config)
-            speechManager.configureElevenLabs(
-                apiKey: config.elevenLabsAPIKey,
-                voiceId: config.elevenLabsVoiceId
-            )
-            speechManager.setVoice(config.elevenLabsVoiceId)
-            speechManager.configureHomeAssistantVoice(baseURL: config.homeAssistantBaseURL, engineId: config.homeAssistantVoice)
-            applyFilmingMode()
+            // Updating the bridge also replaces its active home/away selection.
+            if config.gatewayHost != oldValue.gatewayHost || config.awayHost != oldValue.awayHost
+                || config.gatewayPort != oldValue.gatewayPort || config.channelToken != oldValue.channelToken {
+                bridge.updateConfig(config)
+            }
+            if config.filmingMode != oldValue.filmingMode || config.speechPauseThreshold != oldValue.speechPauseThreshold {
+                applyFilmingMode()
+            }
+            if speechManager.isListening && (config.speech.language != oldValue.speech.language
+                || config.wakeWord != oldValue.wakeWord) {
+                startListening()
+            }
             config.save()
         }
     }
@@ -73,11 +77,6 @@ class SessionViewModel: ObservableObject {
         setupBridgeCallbacks()
         setupCodeDetection()
         rayBanManager.startMonitoringRegistration()
-        speechManager.configureElevenLabs(
-            apiKey: config.elevenLabsAPIKey,
-            voiceId: config.elevenLabsVoiceId
-        )
-        speechManager.configureHomeAssistantVoice(baseURL: config.homeAssistantBaseURL, engineId: config.homeAssistantVoice)
 
         // Forward Ray-Ban frames for SwiftUI reactivity
         rayBanManager.$latestImage
@@ -112,7 +111,7 @@ class SessionViewModel: ObservableObject {
 
     private func setupBridgeCallbacks() {
         // When Claude replies via the channel
-        bridge.onReply = { [weak self] text, audioUrl in
+        bridge.onReply = { [weak self] text, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
 
@@ -120,21 +119,8 @@ class SessionViewModel: ObservableObject {
                 self.lastReplyAsked = text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
                 self.isProcessing = false
 
-                if let audioUrl, let url = URL(string: audioUrl) {
-                    // Play TTS audio from channel server
-                    self.state = .speaking
-                    self.speechManager.playRemoteAudio(url: url) { [weak self] in
-                        Task { @MainActor in
-                            guard let self, self.isConnected, self.state == .speaking else { return }
-                            self.startListening(followUp: true)
-                        }
-                    }
-                } else {
-                    // Fallback to local TTS
-                    self.state = .speaking
-                    self.speechManager.speak(text)
-                    self.observeSpeechCompletion()
-                }
+                // Keep accepting the channel reply envelope, but always render its text locally.
+                self.speakReply(text)
             }
         }
 
@@ -296,6 +282,18 @@ class SessionViewModel: ObservableObject {
 
     // MARK: - Voice
 
+    private var resumeAfterPreview = false
+
+    func toggleVoicePreview() {
+        if speechManager.isPreviewing {
+            speechManager.stopPreview()
+            return
+        }
+        guard !isProcessing, !speechManager.isSpeaking else { return }
+        resumeAfterPreview = speechManager.isListening || state == .standby || state == .listening
+        speechManager.preview(config.speech)
+    }
+
     func toggleListening() {
         if state == .standby {
             talkPressed("screen")
@@ -330,7 +328,7 @@ class SessionViewModel: ObservableObject {
         guard isConnected, frameSourceStatus.isConnected else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self, self.isConnected, !self.speechManager.isListening,
-                  !self.speechManager.isSpeaking, !self.isProcessing else { return }
+                  (!self.speechManager.isSpeaking || self.speechManager.isPreviewing), !self.isProcessing else { return }
             print("[Session] Auto-starting listening")
             self.startListening()
         }
@@ -378,7 +376,11 @@ class SessionViewModel: ObservableObject {
     func talkPressed(_ source: String) {
         guard isConnected else { return }
         print("[Session] Talk pressed (\(source))")
-        if speechManager.isSpeaking { speechManager.stopSpeaking() }
+        if speechManager.isPreviewing {
+            speechManager.stopPreview()
+        } else if speechManager.isSpeaking {
+            speechManager.stopSpeaking()
+        }
         speechManager.playEarcon(up: true)
         armed = true
         startListening()
@@ -425,7 +427,7 @@ class SessionViewModel: ObservableObject {
         if w == "mars" { variants += ["mars's", "mark's", "mar's", "mars'", "marks", "mark"] }
         if w == "claude" { variants += ["claude's", "cloud's", "clouds", "cloud", "claud", "clod"] }
         variants.append(NSRegularExpression.escapedPattern(for: w))
-        let pattern = "^\\W*(?:(?:hey|hi|hay|okay|ok|yo)[\\s,]+)?(?:" + variants.joined(separator: "|") + ")\\b[\\s,.!?:;-]*"
+        let pattern = "^\\W*(?:(?:hey|hi|hay|okay|ok|yo|ehi|ciao|oye|hola)[\\s,]+)?(?:" + variants.joined(separator: "|") + ")\\b[\\s,.!?:;-]*"
         guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
         let ns = text as NSString
         guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
@@ -435,16 +437,19 @@ class SessionViewModel: ObservableObject {
     }
 
     func startListening() {
-        if speechManager.isSpeaking {
-            speechManager.stopSpeaking()
+        if speechManager.isPreviewing {
+            resumeAfterPreview = true
+            return
         }
         do {
-            speechManager.contextualStrings = ["Hey \(config.wakeWord)", config.wakeWord]
-            try speechManager.startListening()
+            try speechManager.startListening(language: config.speech.language, wakeWord: config.wakeWord)
             if micFailures > 0 { print("[Session] Mic back after \(micFailures) failed starts") }
             micFailures = 0
             state = (wakeMode && !armed) ? .standby : .listening
             errorMessage = nil
+        } catch SpeechManager.RecognitionError.unsupportedLanguage {
+            state = .idle
+            errorMessage = "Speech recognition is unavailable for \(config.speech.language.title). Choose another language."
         } catch {
             micFailures += 1
             errorMessage = "Mic: \(error.localizedDescription)"
@@ -474,6 +479,15 @@ class SessionViewModel: ObservableObject {
     }
 
     private func setupBindings() {
+        speechManager.onPreviewFinished = { [weak self] in
+            guard let self, self.resumeAfterPreview, self.isConnected, !self.isProcessing else { return }
+            self.startListening()
+        }
+        speechManager.onSpeechFinished = { [weak self] in
+            guard let self, self.isConnected, self.state == .speaking else { return }
+            self.startListening(followUp: true)
+        }
+
         // When the glasses' audio link comes back, get the mic going again right away.
         NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
             .receive(on: RunLoop.main)
@@ -481,7 +495,8 @@ class SessionViewModel: ObservableObject {
                 guard let self, self.micFailures > 0, self.isConnected,
                       !self.speechManager.isListening, !self.speechManager.isSpeaking, !self.isProcessing else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    guard let self, !self.speechManager.isListening else { return }
+                    guard let self, self.isConnected, !self.speechManager.isListening,
+                          !self.speechManager.isSpeaking, !self.isProcessing else { return }
                     print("[Session] Audio route changed; retrying mic")
                     self.speechManager.rebuildAudioEngine()
                     self.startListening()
@@ -494,7 +509,7 @@ class SessionViewModel: ObservableObject {
         speechManager.$transcribedText
             .receive(on: RunLoop.main)
             .sink { [weak self] partial in
-                guard let self, !self.rayBanManager.cameraOn, !partial.isEmpty,
+                guard let self, !self.speechManager.isPreviewing, !self.rayBanManager.cameraOn, !partial.isEmpty,
                       HomeAssistantClient.pointsAtSomething(partial) else { return }
                 let addressed = !self.wakeMode || self.armed
                     || Self.stripWakeWord(partial, word: self.config.wakeWord) != nil
@@ -510,7 +525,7 @@ class SessionViewModel: ObservableObject {
 
         speechManager.onSpeechPause = { [weak self] text in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.speechManager.isPreviewing else { return }
                 if let send = self.gate(text) {
                     self.armTimer?.invalidate()
                     self.armed = false
@@ -590,13 +605,12 @@ class SessionViewModel: ObservableObject {
            !HomeAssistantClient.needsVision(text) {
             let token = HomeAssistantToken.load()
             if !token.isEmpty,
-               let result = await HomeAssistantClient(baseURL: haURL, token: token).handle(text) {
+               let result = await HomeAssistantClient(baseURL: haURL, token: token)
+                .handle(text, language: config.speech.language) {
                 transcript.append(TranscriptMessage(role: .assistant, text: result.speech))
                 bridge.logLocalExchange(heard: text, said: result.speech)
                 lastReplyAsked = result.speech.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
-                state = .speaking
-                speechManager.speak(result.speech)
-                observeSpeechCompletion()
+                speakReply(result.speech)
                 isProcessing = false
                 return
             }
@@ -644,9 +658,7 @@ class SessionViewModel: ObservableObject {
                     text: response.text,
                     toolCalls: response.tool_calls
                 ))
-                state = .speaking
-                speechManager.speak(response.text)
-                observeSpeechCompletion()
+                speakReply(response.text)
             } catch {
                 errorMessage = error.localizedDescription
                 state = .idle
@@ -655,17 +667,14 @@ class SessionViewModel: ObservableObject {
         }
     }
 
-    private func observeSpeechCompletion() {
-        speechManager.$isSpeaking
-            .dropFirst()
-            .filter { !$0 }
-            .first()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                guard let self, self.isConnected, self.state == .speaking else { return }
-                self.startListening(followUp: true)
-            }
-            .store(in: &cancellables)
+    private func speakReply(_ text: String) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            state = .idle
+            if isConnected { startListening() }
+            return
+        }
+        state = .speaking
+        speechManager.speak(text, preferences: config.speech)
     }
 
     func resetConversation() async {
