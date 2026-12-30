@@ -110,6 +110,9 @@ struct ContentView: View {
                 frameSourceStatus: viewModel.frameSourceStatus,
                 rayBanManager: viewModel.rayBanManager,
                 modeManager: viewModel.modeManager,
+                speechManager: viewModel.speechManager,
+                isProcessing: viewModel.isProcessing,
+                togglePreview: viewModel.toggleVoicePreview,
                 onConnect: { Task { await viewModel.connect() } },
                 onConnectGlasses: { Task { await viewModel.connectGlasses() } }
             )

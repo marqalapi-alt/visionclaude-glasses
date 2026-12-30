@@ -2,124 +2,22 @@ import Foundation
 import Speech
 import AVFoundation
 
-// MARK: - ElevenLabs Voice Directory
+/// The audio tap runs off the main actor. Detach the request before ending it,
+/// so preview audio cannot race an append into a closing recognition task.
+private final class RecognitionInput {
+    private let lock = NSLock()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
 
-struct ElevenLabsVoice: Identifiable, Codable, Hashable {
-    let id: String
-    let name: String
-    let description: String
-    let gender: String
-
-    var icon: String {
-        gender == "female" ? "person.crop.circle.fill" : "person.crop.circle"
+    func setRequest(_ next: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock()
+        request = next
+        lock.unlock()
     }
 
-    static let allVoices: [ElevenLabsVoice] = [
-        ElevenLabsVoice(id: "21m00Tcm4TlvDq8ikWAM", name: "Rachel", description: "Calm & warm", gender: "female"),
-        ElevenLabsVoice(id: "29vD33N1CtxCmqQRPOHJ", name: "Drew", description: "Well-rounded", gender: "male"),
-        ElevenLabsVoice(id: "2EiwWnXFnvU5JabPnv8n", name: "Clyde", description: "Deep & strong", gender: "male"),
-        ElevenLabsVoice(id: "5Q0t7uMcjvnagumLfvZi", name: "Paul", description: "Ground news", gender: "male"),
-        ElevenLabsVoice(id: "AZnzlk1XvdvUeBnXmlld", name: "Domi", description: "Assertive", gender: "female"),
-        ElevenLabsVoice(id: "CYw3kZ02Hs0563khs1Fj", name: "Dave", description: "British conversational", gender: "male"),
-        ElevenLabsVoice(id: "D38z5RcWu1voky8WS1ja", name: "Fin", description: "Irish", gender: "male"),
-        ElevenLabsVoice(id: "EXAVITQu4vr4xnSDxMaL", name: "Sarah", description: "Soft & young", gender: "female"),
-        ElevenLabsVoice(id: "ErXwobaYiN019PkySvjV", name: "Antoni", description: "Well-rounded", gender: "male"),
-        ElevenLabsVoice(id: "MF3mGyEYCl7XYWbV9V6O", name: "Elli", description: "Young & emotional", gender: "female"),
-    ]
-
-    static func voice(for id: String) -> ElevenLabsVoice {
-        allVoices.first { $0.id == id } ?? allVoices[0]
-    }
-}
-
-// MARK: - ElevenLabs REST TTS Client (no package dependency)
-
-class ElevenLabsTTSClient {
-    private let apiKey: String
-    private let session = URLSession.shared
-
-    init(apiKey: String) {
-        self.apiKey = apiKey
-    }
-
-    /// Synthesize with optimized latency settings
-    func synthesize(text: String, voiceId: String) async throws -> Data {
-        // Use streaming endpoint for lower time-to-first-byte
-        let url = URL(string: "https://api.elevenlabs.io/v1/text-to-speech/\(voiceId)/stream")!
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
-        request.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
-        request.timeoutInterval = 15
-
-        let body: [String: Any] = [
-            "text": text,
-            // Flash model — ~75% faster than multilingual_v2, still high quality
-            "model_id": "eleven_flash_v2_5",
-            "voice_settings": [
-                "stability": 0.5,
-                "similarity_boost": 0.75,
-                "style": 0.0,
-                "use_speaker_boost": true
-            ],
-            // Optimize for low latency
-            "optimize_streaming_latency": 3
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let errorBody = String(data: data, encoding: .utf8) ?? "unknown"
-            throw NSError(domain: "ElevenLabs", code: statusCode,
-                         userInfo: [NSLocalizedDescriptionKey: "ElevenLabs API error \(statusCode): \(errorBody)"])
-        }
-
-        return data
-    }
-}
-
-// MARK: - Audio Player for MP3 data
-
-class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
-    static let shared = AudioDataPlayer()
-    private var player: AVAudioPlayer?
-    private var completion: (() -> Void)?
-
-    func play(data: Data, completion: @escaping () -> Void) {
-        self.completion = completion
-
-        do {
-            let session = AVAudioSession.sharedInstance()
-            // Keep the voice-chat session (glasses HFP) instead of
-            // switching to .playback, which drops the glasses link.
-            if session.category != .playAndRecord {
-                try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-                try session.setActive(true)
-            }
-
-            player = try AVAudioPlayer(data: data)
-            player?.delegate = self
-            player?.play()
-        } catch {
-            print("[AudioPlayer] Error: \(error)")
-            completion()
-        }
-    }
-
-    func stop() {
-        player?.stop()
-        player = nil
-        completion?()
-        completion = nil
-    }
-
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in
-            self.completion?()
-            self.completion = nil
-        }
+    func append(_ buffer: AVAudioPCMBuffer) {
+        guard lock.try() else { return }
+        defer { lock.unlock() }
+        request?.append(buffer)
     }
 }
 
@@ -130,29 +28,23 @@ class SpeechManager: NSObject, ObservableObject {
     // STT state
     @Published var transcribedText: String = ""
     @Published var isListening: Bool = false
-    @Published var isSpeaking: Bool = false
+    @Published private(set) var isSpeaking: Bool = false
 
     // STT
-    private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var speechRecognizer: SFSpeechRecognizer?
+    private var recognitionLanguage: SpeechLanguage?
+    private let input = RecognitionInput()
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest? {
+        didSet { input.setRequest(recognitionRequest) }
+    }
     private var recognitionTask: SFSpeechRecognitionTask?
     private var audioEngine = AVAudioEngine()
 
-    // TTS — ElevenLabs (direct REST, no package)
-    private var elevenLabsClient: ElevenLabsTTSClient?
-    private var elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM" // Rachel default
-
-    // TTS — a Home Assistant speech engine (e.g. a Fish Audio voice), streamed.
-    // Takes priority over ElevenLabs when set. Token is read from the Keychain.
-    private var haVoiceBaseURL: URL?
-    private var haVoiceEngine: String = ""
-    private let wavStream = WAVStreamPlayer()
-
-    // Fallback TTS — Apple (if no ElevenLabs key)
     private let appleSynthesizer = AVSpeechSynthesizer()
-
-    /// Words to bias recognition toward (the wake word).
-    var contextualStrings: [String] = []
+    private var activeUtterance: AVSpeechUtterance?
+    @Published private(set) var isPreviewing = false
+    var onPreviewFinished: (() -> Void)?
+    private var contextualStrings: [String] = []
 
     // Pause detection
     private var silenceTimer: Timer?
@@ -167,33 +59,6 @@ class SpeechManager: NSObject, ObservableObject {
         appleSynthesizer.delegate = self
     }
 
-    // MARK: - Configuration
-
-    func configureElevenLabs(apiKey: String, voiceId: String? = nil) {
-        if !apiKey.isEmpty {
-            elevenLabsClient = ElevenLabsTTSClient(apiKey: apiKey)
-            if let voiceId { elevenLabsVoiceId = voiceId }
-            let voice = ElevenLabsVoice.voice(for: elevenLabsVoiceId)
-            print("[Speech] ElevenLabs TTS configured (voice: \(voice.name))")
-        } else {
-            elevenLabsClient = nil
-            print("[Speech] No ElevenLabs key — using Apple TTS fallback")
-        }
-    }
-
-    func configureHomeAssistantVoice(baseURL: URL?, engineId: String) {
-        let engine = engineId.trimmingCharacters(in: .whitespacesAndNewlines)
-        haVoiceBaseURL = engine.isEmpty ? nil : baseURL
-        haVoiceEngine = engine
-        if haVoiceBaseURL != nil { print("[Speech] Home Assistant voice: \(engine)") }
-    }
-
-    func setVoice(_ voiceId: String) {
-        elevenLabsVoiceId = voiceId
-        let voice = ElevenLabsVoice.voice(for: voiceId)
-        print("[Speech] Voice changed to: \(voice.name)")
-    }
-
     // MARK: - Authorization
 
     func requestAuthorization() async -> Bool {
@@ -205,7 +70,7 @@ class SpeechManager: NSObject, ObservableObject {
         return status == .authorized
     }
 
-    // MARK: - STT (Apple Speech — on-device)
+    // MARK: - STT (prefer on-device when supported)
 
     // The mic (audio engine + tap) stays on the whole time the app is connected; only the
     // recognition request starts and stops. While the phone is locked, iOS lets an app keep
@@ -218,10 +83,18 @@ class SpeechManager: NSObject, ObservableObject {
     /// request isn't cut off: only a real pause (pauseThreshold of silence) ends it.
     private var carried = ""
 
-    func startListening() throws {
+    enum RecognitionError: Error { case unsupportedLanguage }
+
+    func startListening(language: SpeechLanguage, wakeWord: String) throws {
+        guard !isPreviewing else { return }
         if isSpeaking { stopSpeaking() }
-        endRecognition()
-        carried = ""
+        stopListening()
+        if recognitionLanguage != language || speechRecognizer == nil {
+            speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: language.rawValue))
+            recognitionLanguage = language
+        }
+        guard speechRecognizer != nil else { throw RecognitionError.unsupportedLanguage }
+        contextualStrings = language.recognitionHints(for: wakeWord)
         if !micRunning || !audioEngine.isRunning { try startMic() }
         beginRecognition()
         isListening = true
@@ -292,8 +165,8 @@ class SpeechManager: NSObject, ObservableObject {
             throw NSError(domain: "SpeechManager", code: -1,
                          userInfo: [NSLocalizedDescriptionKey: "Audio input not ready — try again"])
         }
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: recordingFormat) { [weak self] buffer, _ in
-            self?.recognitionRequest?.append(buffer)
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: recordingFormat) { [input] buffer, _ in
+            input.append(buffer)
         }
         audioEngine.prepare()
         try audioEngine.start()
@@ -351,16 +224,20 @@ class SpeechManager: NSObject, ObservableObject {
     }
 
     private func endRecognition() {
-        recognitionRequest?.endAudio()
+        let previous = recognitionRequest
         recognitionRequest = nil
+        previous?.endAudio()
         recognitionTask?.cancel()
         recognitionTask = nil
     }
 
     private func resetSilenceTimer() {
         silenceTimer?.invalidate()
-        silenceTimer = Timer.scheduledTimer(withTimeInterval: pauseThreshold, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.handleSpeechPause() }
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: pauseThreshold, repeats: false) { [weak self] timer in
+            Task { @MainActor in
+                guard let self, self.silenceTimer === timer, self.isListening, !self.isPreviewing else { return }
+                self.handleSpeechPause()
+            }
         }
     }
 
@@ -373,16 +250,26 @@ class SpeechManager: NSObject, ObservableObject {
 
     // MARK: - TTS
 
-    func speak(_ text: String) {
+    func speak(_ text: String, preferences: SpeechPreferences) {
+        stopListening()
+        if isSpeaking { stopSpeaking() }
+        let utterance = preferences.utterance(for: text)
+        activeUtterance = utterance
         isSpeaking = true
+        appleSynthesizer.speak(utterance)
+    }
 
-        if let base = haVoiceBaseURL, !HomeAssistantToken.load().isEmpty {
-            speakWithHomeAssistant(base: base, text: text)
-        } else if let client = elevenLabsClient {
-            speakWithElevenLabs(client, text: text)
-        } else {
-            speakWithApple(text)
-        }
+    func preview(_ preferences: SpeechPreferences) {
+        guard !isSpeaking else { return }
+        isPreviewing = true
+        transcribedText = ""
+        speak(preferences.language.sample, preferences: preferences)
+    }
+
+    func stopPreview() {
+        guard isPreviewing, let utterance = activeUtterance else { return }
+        appleSynthesizer.stopSpeaking(at: .immediate)
+        playbackEnded(utterance)
     }
 
     /// Short two-note tone: rising = "I'm listening", falling = "stopped listening".
@@ -419,127 +306,30 @@ class SpeechManager: NSObject, ObservableObject {
         earconPlayer?.play()
     }
 
+    /// Disconnects and interruptions must cancel pending preview resumption too.
     func stopSpeaking() {
-        stopStream()
-        AudioDataPlayer.shared.stop()
+        activeUtterance = nil
         appleSynthesizer.stopSpeaking(at: .immediate)
+        isPreviewing = false
         isSpeaking = false
     }
 
-    /// Play TTS audio from a remote URL (used in channel mode where server generates TTS)
-    func playRemoteAudio(url: URL, completion: @escaping () -> Void) {
-        isSpeaking = true
-        Task {
-            do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                    print("[Speech] Remote audio fetch failed")
-                    await MainActor.run { self.isSpeaking = false }
-                    completion()
-                    return
-                }
-                print("[Speech] Playing remote audio: \(data.count) bytes from \(url.lastPathComponent)")
-                AudioDataPlayer.shared.play(data: data) { [weak self] in
-                    Task { @MainActor in
-                        self?.isSpeaking = false
-                        print("[Speech] Remote audio playback finished")
-                    }
-                    completion()
-                }
-            } catch {
-                print("[Speech] Remote audio error: \(error)")
-                await MainActor.run { self.isSpeaking = false }
-                completion()
+    private func playbackEnded(_ utterance: AVSpeechUtterance) {
+        guard activeUtterance === utterance else { return }
+        if isPreviewing {
+            // Drop the tail of Bluetooth playback and the last mic tap buffer.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.activeUtterance === utterance else { return }
+                self.activeUtterance = nil
+                self.isPreviewing = false
+                self.isSpeaking = false
+                self.onPreviewFinished?()
             }
+        } else {
+            activeUtterance = nil
+            isSpeaking = false
+            onSpeechFinished?()
         }
-    }
-
-    /// Asks Home Assistant for a TTS URL as streaming WAV, then plays the audio
-    /// as it arrives, so speech starts with the first chunk (~1 s for Fish
-    /// Audio) instead of after the whole file is made. Any failure before audio
-    /// starts falls back to the iPhone voice.
-    private func speakWithHomeAssistant(base: URL, text: String) {
-        let engine = haVoiceEngine
-        let token = HomeAssistantToken.load()
-        wavStream.stop()
-        Task {
-            let started = Date()
-            do {
-                var req = URLRequest(url: base.appendingPathComponent("api/tts_get_url"))
-                req.httpMethod = "POST"
-                req.timeoutInterval = 4
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try JSONSerialization.data(withJSONObject: [
-                    "engine_id": engine, "message": String(text.prefix(1500)), "cache": true,
-                    "options": ["preferred_format": "wav", "preferred_sample_rate": 24000, "preferred_sample_channels": 1],
-                ] as [String: Any])
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                      let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let path = json["path"] as? String,
-                      let audioURL = URL(string: path, relativeTo: base)?.absoluteURL else {
-                    throw NSError(domain: "HAVoice", code: (resp as? HTTPURLResponse)?.statusCode ?? 0)
-                }
-                try await wavStream.play(url: audioURL, onStart: {
-                    print("[Speech] Home Assistant voice started after \(Int(Date().timeIntervalSince(started) * 1000)) ms")
-                })
-                await MainActor.run {
-                    self.isSpeaking = false
-                    self.onSpeechFinished?()
-                }
-            } catch is CancellationError {
-                // stopped by the user
-            } catch {
-                print("[Speech] Home Assistant voice failed (\(error.localizedDescription))")
-                if !wavStream.didStartAudio {
-                    await MainActor.run { self.speakWithApple(text) }
-                } else {
-                    await MainActor.run { self.isSpeaking = false; self.onSpeechFinished?() }
-                }
-            }
-        }
-    }
-
-    private func stopStream() {
-        wavStream.stop()
-    }
-
-    private func speakWithElevenLabs(_ client: ElevenLabsTTSClient, text: String) {
-        Task {
-            do {
-                let voiceName = ElevenLabsVoice.voice(for: elevenLabsVoiceId).name
-                print("[Speech] ElevenLabs: synthesizing (voice: \(voiceName))...")
-                let audioData = try await client.synthesize(text: text, voiceId: elevenLabsVoiceId)
-                print("[Speech] ElevenLabs: received \(audioData.count) bytes, playing...")
-
-                AudioDataPlayer.shared.play(data: audioData) { [weak self] in
-                    Task { @MainActor in
-                        self?.isSpeaking = false
-                        self?.onSpeechFinished?()
-                        print("[Speech] ElevenLabs playback finished")
-                    }
-                }
-            } catch {
-                print("[Speech] ElevenLabs error: \(error.localizedDescription)")
-                print("[Speech] Falling back to Apple TTS...")
-                speakWithApple(text)
-            }
-        }
-    }
-
-    private func speakWithApple(_ text: String) {
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-
-        if let premiumVoice = AVSpeechSynthesisVoice.speechVoices().first(where: {
-            $0.language == "en-US" && $0.quality == .enhanced
-        }) {
-            utterance.voice = premiumVoice
-        }
-
-        appleSynthesizer.speak(utterance)
     }
 
     func setPauseThreshold(_ threshold: TimeInterval) {
@@ -547,157 +337,12 @@ class SpeechManager: NSObject, ObservableObject {
     }
 }
 
-// MARK: - AVSpeechSynthesizerDelegate (Apple TTS fallback)
-
 extension SpeechManager: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.isSpeaking = false
-            self.onSpeechFinished?()
-        }
+        Task { @MainActor in self.playbackEnded(utterance) }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.isSpeaking = false }
-    }
-}
-
-
-// MARK: - Streaming WAV player
-
-/// Plays a streaming 16-bit PCM WAV over HTTP while it downloads (the format
-/// Home Assistant returns for preferred_format=wav). AVPlayer can't play Home
-/// Assistant's chunked TTS streams, so this feeds PCM buffers to AVAudioEngine.
-final class WAVStreamPlayer {
-    private var engine: AVAudioEngine?
-    private var node: AVAudioPlayerNode?
-    private var task: Task<Void, Error>?
-    private(set) var didStartAudio = false
-    private let lock = NSLock()
-
-    struct StreamError: LocalizedError {
-        let errorDescription: String?
-    }
-
-    func stop() {
-        task?.cancel()
-        task = nil
-        node?.stop()
-        engine?.stop()
-        node = nil
-        engine = nil
-    }
-
-    /// Returns when playback has finished. Throws if nothing arrives within
-    /// `firstByteTimeout` or the stream isn't 16-bit PCM WAV.
-    func play(url: URL, firstByteTimeout: TimeInterval = 5, onStart: @escaping () -> Void) async throws {
-        stop()
-        didStartAudio = false
-        let t = Task<Void, Error> { try await self.run(url: url, firstByteTimeout: firstByteTimeout, onStart: onStart) }
-        task = t
-        try await t.value
-    }
-
-    private func run(url: URL, firstByteTimeout: TimeInterval, onStart: @escaping () -> Void) async throws {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = firstByteTimeout
-        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-            throw StreamError(errorDescription: "HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)")
-        }
-
-        var header = [UInt8]()
-        var format: AVAudioFormat?
-        var bytesPerFrame = 2
-        var pending = [UInt8]()
-        var scheduled = 0
-        var lastScheduled: (() -> Void)?
-        let done = AsyncStream<Void>.makeStream()
-
-        func setUp(sampleRate: Double, channels: Int) throws {
-            guard let f = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
-                                        channels: AVAudioChannelCount(channels), interleaved: false) else {
-                throw StreamError(errorDescription: "bad audio format")
-            }
-            let e = AVAudioEngine()
-            let n = AVAudioPlayerNode()
-            e.attach(n)
-            e.connect(n, to: e.mainMixerNode, format: f)
-            try e.start()
-            n.play()
-            engine = e; node = n; format = f
-            bytesPerFrame = 2 * channels
-        }
-
-        func schedule(_ raw: ArraySlice<UInt8>, last: Bool) {
-            guard let f = format, let n = node else { return }
-            let frames = raw.count / bytesPerFrame
-            guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: AVAudioFrameCount(frames)) else {
-                if last { done.continuation.finish() }
-                return
-            }
-            buf.frameLength = AVAudioFrameCount(frames)
-            let ch = Int(f.channelCount)
-            raw.withUnsafeBytes { p in
-                let s16 = p.bindMemory(to: Int16.self)
-                for c in 0..<ch {
-                    let out = buf.floatChannelData![c]
-                    for i in 0..<frames { out[i] = Float(Int16(littleEndian: s16[i * ch + c])) / 32768 }
-                }
-            }
-            scheduled += 1
-            if last {
-                n.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { _ in done.continuation.finish() }
-            } else {
-                n.scheduleBuffer(buf, completionHandler: nil)
-            }
-            if !didStartAudio { didStartAudio = true; onStart() }
-        }
-
-        let chunk = 4800 // ~0.1 s at 24 kHz mono 16-bit
-        for try await b in bytes {
-            try Task.checkCancellation()
-            if format == nil {
-                header.append(b)
-                // Find the "data" chunk; the stream's sizes are 0xFFFFFFFF, so ignore them.
-                if header.count >= 12, let dataIdx = Self.find(Array("data".utf8), in: header), header.count >= dataIdx + 8 {
-                    guard let fmtIdx = Self.find(Array("fmt ".utf8), in: header), header.count >= fmtIdx + 24 else {
-                        throw StreamError(errorDescription: "not a WAV stream")
-                    }
-                    let audioFormat = Int(header[fmtIdx + 8]) | Int(header[fmtIdx + 9]) << 8
-                    let channels = Int(header[fmtIdx + 10]) | Int(header[fmtIdx + 11]) << 8
-                    let rate = (fmtIdx + 12..<fmtIdx + 16).reversed().reduce(0) { $0 << 8 | Int(header[$1]) }
-                    let bits = Int(header[fmtIdx + 22]) | Int(header[fmtIdx + 23]) << 8
-                    guard audioFormat == 1, bits == 16, channels > 0, rate > 0 else {
-                        throw StreamError(errorDescription: "unsupported WAV (format \(audioFormat), \(bits) bit)")
-                    }
-                    try setUp(sampleRate: Double(rate), channels: channels)
-                    pending.append(contentsOf: header[(dataIdx + 8)...])
-                    header.removeAll()
-                } else if header.count > 4096 {
-                    throw StreamError(errorDescription: "no audio data in stream")
-                }
-                continue
-            }
-            pending.append(b)
-            if pending.count >= chunk {
-                let usable = pending.count - pending.count % bytesPerFrame
-                schedule(pending[0..<usable], last: false)
-                pending.removeFirst(usable)
-            }
-        }
-        guard format != nil else { throw StreamError(errorDescription: "empty stream") }
-        schedule(pending[0..<(pending.count - pending.count % bytesPerFrame)], last: true)
-        _ = lastScheduled
-        for await _ in done.stream {}
-        try Task.checkCancellation()
-        node?.stop()
-        engine?.stop()
-    }
-
-    private static func find(_ needle: [UInt8], in hay: [UInt8]) -> Int? {
-        guard hay.count >= needle.count else { return nil }
-        for i in 0...(hay.count - needle.count) where Array(hay[i..<i + needle.count]) == needle { return i }
-        return nil
+        Task { @MainActor in self.playbackEnded(utterance) }
     }
 }
